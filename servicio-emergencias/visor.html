@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SENTIR SOA — Visor de Prueba (Mapa y Emergencias)</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    body { margin: 0; background: #f3f5f9; color: #1f2937; }
+    header { background: #1e3a8a; color: #fff; padding: 12px 20px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+    header h1 { margin: 0; font-size: 18px; }
+    .badge { font-size: 12px; padding: 3px 8px; border-radius: 999px; font-weight: 600; display: inline-block; }
+    .alta { background: #fee2e2; color: #b91c1c; }
+    .media { background: #fef3c7; color: #b45309; }
+    .baja { background: #dcfce7; color: #15803d; }
+    .layout { display: grid; grid-template-columns: 380px 1fr; height: calc(100vh - 54px); }
+    @media (max-width: 900px) { .layout { grid-template-columns: 1fr; height: auto; } #map { height: 420px; } }
+    aside { background: #fff; border-right: 1px solid #e5e7eb; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px; }
+    .card { border: 1px solid #e5e7eb; border-radius: 10px; padding: 12px; background: #fff; }
+    .card h2 { margin: 0 0 8px 0; font-size: 14px; color: #1e3a8a; }
+    input, select, textarea, button { width: 100%; padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 13px; margin-bottom: 6px; }
+    button { background: #1d4ed8; color: #fff; border: none; font-weight: 600; cursor: pointer; }
+    button:hover { background: #1e40af; }
+    button.sec { background: #475569; }
+    button.ok { background: #0f766e; }
+    .em-item { border: 1px solid #e5e7eb; border-radius: 8px; padding: 10px; margin-bottom: 8px; cursor: pointer; transition: border-color .15s; }
+    .em-item:hover { border-color: #2563eb; background: #f8fafc; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+    #map { width: 100%; height: 100%; min-height: 450px; }
+    .status { font-size: 12px; color: #4b5563; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>SENTIR — Visor Web SOA (Emergencias + Servicio de Ubicación)</h1>
+    </div>
+    <div id="userStatus" style="font-size:13px;">No autenticado</div>
+  </header>
+
+  <div class="layout">
+    <aside>
+      <div class="card" id="loginCard">
+        <h2>1. Iniciar sesión (POST /auth/login)</h2>
+        <input id="correo" type="email" value="gestion.riesgo@ocana.gov.co" placeholder="Correo" />
+        <input id="clave" type="password" value="sentir2026" placeholder="Contraseña" />
+        <button onclick="login()">Ingresar y cargar mapa</button>
+        <div id="loginMsg" class="status"></div>
+      </div>
+
+      <div class="card" id="appPanel" style="display:none;">
+        <h2>2. Emergencias activas (GET /emergencias)</h2>
+        <button class="sec" onclick="cargarTodo()">Actualizar emergencias y zonas</button>
+        <div id="listaEmergencias"></div>
+      </div>
+
+      <div class="card" id="formCard" style="display:none;">
+        <h2>3. Registrar emergencia (POST /emergencias)</h2>
+        <div class="status" style="margin-bottom:6px;">Haz clic en el mapa para fijar latitud y longitud.</div>
+        <input id="fNombre" placeholder="Nombre (ej. Vendaval Santa Clara)" />
+        <select id="fTipo">
+          <option value="inundacion">inundacion</option>
+          <option value="deslizamiento">deslizamiento</option>
+          <option value="incendio">incendio</option>
+          <option value="huracan">huracan</option>
+          <option value="sismo">sismo</option>
+          <option value="otro" selected>otro</option>
+        </select>
+        <input id="fDesc" placeholder="Descripción" />
+        <input id="fDir" placeholder="Dirección / Barrio" />
+        <div class="row">
+          <input id="fLat" type="number" step="any" placeholder="Latitud" value="8.2420" />
+          <input id="fLon" type="number" step="any" placeholder="Longitud" value="-73.3590" />
+        </div>
+        <div class="row">
+          <input id="fPer" type="number" placeholder="Personas afectadas" value="35" />
+          <input id="fHer" type="number" placeholder="Heridos" value="2" />
+        </div>
+        <button class="ok" onclick="registrar()">Registrar emergencia</button>
+        <div id="regMsg" class="status"></div>
+      </div>
+    </aside>
+
+    <div id="map"></div>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script>
+    const API = window.location.origin;
+    let token = null;
+    let marcadorTemp = null;
+
+    const map = L.map("map").setView([8.2378, -73.3561], 14);
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      attribution: "&copy; OpenStreetMap"
+    }).addTo(map);
+    const capaZonas = L.layerGroup().addTo(map);
+
+    map.on("click", (e) => {
+      const lat = Number(e.latlng.lat.toFixed(6));
+      const lon = Number(e.latlng.lng.toFixed(6));
+      document.getElementById("fLat").value = lat;
+      document.getElementById("fLon").value = lon;
+      if (marcadorTemp) map.removeLayer(marcadorTemp);
+      marcadorTemp = L.marker([lat, lon]).addTo(map).bindPopup("Punto seleccionado para nueva emergencia").openPopup();
+    });
+
+    function colorGravedad(g) {
+      if (g === "alta") return "#dc2626";
+      if (g === "media") return "#d97706";
+      return "#16a34a";
+    }
+
+    async function apiFetch(path, opts = {}) {
+      const headers = { ...(opts.headers || {}) };
+      if (token) headers["Authorization"] = "Bearer " + token;
+      const res = await fetch(API + path, { ...opts, headers });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ detail: res.statusText }));
+        throw new Error(err.detail || "Error HTTP " + res.status);
+      }
+      return res;
+    }
+
+    async function login() {
+      const msg = document.getElementById("loginMsg");
+      msg.textContent = "Conectando...";
+      try {
+        const res = await apiFetch("/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            correo: document.getElementById("correo").value,
+            clave: document.getElementById("clave").value
+          })
+        });
+        const data = await res.json();
+        token = data.token;
+        document.getElementById("userStatus").textContent = `${data.nombre} · ${data.entidad}`;
+        document.getElementById("loginCard").style.display = "none";
+        document.getElementById("appPanel").style.display = "block";
+        document.getElementById("formCard").style.display = "block";
+        await cargarTodo();
+      } catch (e) {
+        msg.textContent = "Error: " + e.message;
+      }
+    }
+
+    async function cargarTodo() {
+      const [emRes, zRes] = await Promise.all([apiFetch("/emergencias"), apiFetch("/zonas")]);
+      const emergencias = await emRes.json();
+      const zonas = await zRes.json();
+
+      const cont = document.getElementById("listaEmergencias");
+      cont.innerHTML = "";
+      emergencias.forEach((em) => {
+        const div = document.createElement("div");
+        div.className = "em-item";
+        div.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <strong>${em.nombre}</strong>
+            <span class="badge ${em.gravedad}">${em.gravedad.toUpperCase()}</span>
+          </div>
+          <div class="status">${em.tipo} · ${em.zonasAfectadas} zonas · ${em.personasAfectadas} afectados</div>
+          <div class="status">${em.motivo}</div>
+          <div style="margin-top:6px;display:flex;gap:6px;">
+            <button style="padding:4px 8px;font-size:12px;" onclick="event.stopPropagation(); verUbicacion(${em.id})">Ver en mapa</button>
+            <button class="sec" style="padding:4px 8px;font-size:12px;" onclick="event.stopPropagation(); descargarPdf(${em.id})">PDF</button>
+          </div>
+        `;
+        div.onclick = () => verUbicacion(em.id);
+        cont.appendChild(div);
+      });
+
+      pintarZonas(zonas);
+    }
+
+    function pintarZonas(zonas) {
+      capaZonas.clearLayers();
+      zonas.forEach((z) => {
+        const c = colorGravedad(z.gravedad);
+        L.circleMarker([z.latitud, z.longitud], {
+          radius: 10,
+          color: c,
+          fillColor: c,
+          fillOpacity: 0.75,
+          weight: 2
+        })
+          .bindPopup(`
+            <strong>${z.nombre}</strong><br/>
+            Emergencia: ${z.emergencia || ""}<br/>
+            Gravedad: <b>${z.gravedad.toUpperCase()}</b><br/>
+            Afectados: ${z.personasAfectadas}<br/>
+            <small>${z.motivo}</small>
+          `)
+          .addTo(capaZonas);
+      });
+    }
+
+    async function verUbicacion(id) {
+      const res = await apiFetch(`/emergencias/${id}/ubicacion`);
+      const data = await res.json();
+      pintarZonas(data.zonas);
+      map.setView([data.ubicacion.latitud, data.ubicacion.longitud], 15);
+      L.marker([data.ubicacion.latitud, data.ubicacion.longitud])
+        .addTo(capaZonas)
+        .bindPopup(`<b>${data.nombre}</b><br/>${data.ubicacion.direccion} (${data.ubicacion.municipio})`)
+        .openPopup();
+    }
+
+    async function registrar() {
+      const msg = document.getElementById("regMsg");
+      msg.textContent = "Registrando en servicio-emergencias + servicio-ubicacion...";
+      try {
+        const res = await apiFetch("/emergencias", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            nombre: document.getElementById("fNombre").value || "Emergencia de prueba",
+            tipo: document.getElementById("fTipo").value,
+            descripcion: document.getElementById("fDesc").value || "Registro desde visor web",
+            municipio: "Ocaña",
+            direccion: document.getElementById("fDir").value || "Punto seleccionado",
+            latitud: parseFloat(document.getElementById("fLat").value),
+            longitud: parseFloat(document.getElementById("fLon").value),
+            personasAfectadas: parseInt(document.getElementById("fPer").value || "0", 10),
+            heridos: parseInt(document.getElementById("fHer").value || "0", 10),
+            desaparecidos: 0,
+            fallecidos: 0
+          })
+        });
+        const creada = await res.json();
+        msg.textContent = `Creada ID ${creada.id} (${creada.gravedad})`;
+        if (marcadorTemp) { map.removeLayer(marcadorTemp); marcadorTemp = null; }
+        await cargarTodo();
+        await verUbicacion(creada.id);
+      } catch (e) {
+        msg.textContent = "Error: " + e.message;
+      }
+    }
+
+    async function descargarPdf(emergenciaId) {
+      const res = await apiFetch("/reportes", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ emergenciaId, tipo: "Reporte de situación actual", formato: "PDF", incluirZonas: true })
+      });
+      const rep = await res.json();
+      const fileRes = await apiFetch(`/reportes/${rep.id}/archivo`);
+      const blob = await fileRes.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `reporte_sentir_${rep.id}.pdf`;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+  </script>
+</body>
+</html>
